@@ -81,6 +81,21 @@
     "dongle_operation_unsupported_v1": {
       "message": "Dongle operations are not supported with the V1 protocol."
     },
+    "inverter_coordinator_not_found": {
+      "message": "No loaded Solplanet gateway reports these inverters: {identifiers}."
+    },
+    "modbus_address_out_of_range": {
+      "message": "The register address does not fit the {register_type} register table, which starts at {base}."
+    },
+    "modbus_read_failed": {
+      "message": "Failed to read the Modbus registers: {error}"
+    },
+    "modbus_read_single_target": {
+      "message": "Select exactly one inverter to read from."
+    },
+    "no_valid_inverter_targets": {
+      "message": "No valid Solplanet inverter entities or devices were selected."
+    },
     "invalid_action_target": {
       "message": "{target} is not a valid target for this Solplanet action."
     },

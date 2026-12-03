@@ -54,4 +54,6 @@ The 60-second interval applies to live inverter, battery, meter, and dongle-warn
 
 For V2 hardware, the integration uses local CGI endpoints to read device data and apply supported settings. It also uses `fdbg.cgi` to tunnel some Modbus reads and writes. Responses can contain raw hexadecimal Modbus data rather than user-friendly values.
 
+To look at raw values, run the `solplanet.modbus_read_registers` action from **Developer tools > Actions**. Choose one inverter, a holding (from 40001) or input (from 30001) register address, and up to 50 registers. It only reads, and returns each register as an unsigned 16-bit number, with `null` for 65535. Every call is an extra request to the dongle.
+
 Do not send write payloads copied from a forum post or another inverter model. A raw write can change battery operation, inverter power, export compliance settings, or other safety-related configuration. Use the entities and actions we provide, where inputs can be validated, instead of calling raw control endpoints.

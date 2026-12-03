@@ -447,3 +447,51 @@ modbus_write_single_holding_register:
       default: false
       selector:
         boolean: {}
+
+modbus_read_registers:
+  name: Modbus read registers
+  description: Read raw 16-bit registers through the dongle and return them. Nothing is written.
+  fields:
+    device_id:
+      name: Inverter
+      description: The inverter whose dongle is asked.
+      required: true
+      selector:
+        device:
+          integration: solplanet
+    device_address:
+      name: Device address
+      description: The Modbus device address.
+      default: 3
+      selector:
+        number:
+          min: 1
+          max: 247
+          mode: box
+    register_type:
+      name: Register type
+      description: Holding registers start at 40001, input registers at 30001.
+      default: holding
+      selector:
+        select:
+          options:
+            - holding
+            - input
+    register_address:
+      name: Register address
+      description: Full address of the first register, such as 41501.
+      required: true
+      selector:
+        number:
+          min: 30001
+          max: 105536
+          mode: box
+    register_count:
+      name: Register count
+      description: How many consecutive registers to read. A value of 65535 is returned as null.
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 50
+          mode: box

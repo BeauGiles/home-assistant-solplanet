@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import probatio
 import pytest
@@ -16,6 +16,7 @@ from custom_components.solplanet.client import BatterySchedule, BatteryWorkModes
 from custom_components.solplanet.const import (
     DOMAIN,
 )
+from custom_components.solplanet.modbus import DataType
 from tests.helpers import FakeCoordinator
 
 
@@ -26,7 +27,7 @@ class FakeServiceRegistry:
         self.handlers: dict[str, object] = {}
         self.schemas: dict[str, probatio.Schema] = {}
 
-    def async_register(self, domain, name, handler, *, schema) -> None:
+    def async_register(self, domain, name, handler, *, schema, supports_response=None) -> None:
         assert domain == DOMAIN
         self.handlers[name] = handler
         self.schemas[name] = schema
@@ -78,6 +79,7 @@ async def _setup_services(coordinator: FakeCoordinator | object | None = None):
         "battery-device": _device((DOMAIN, "battery_bat-1")),
         "meter-device": _device((DOMAIN, "meter_meter-1")),
         "stale-battery": _device((DOMAIN, "battery_missing")),
+        "inverter-device": _device((DOMAIN, "inverter_bat-1")),
         "stale-meter": _device((DOMAIN, "meter_missing")),
         "other-battery": _device((DOMAIN, "battery_bat-1"), entry_id="entry-2"),
         "second-local-battery": _device((DOMAIN, "battery_bat-2")),
@@ -99,6 +101,7 @@ async def _setup_services(coordinator: FakeCoordinator | object | None = None):
         "set_meter_zero_power",
         "disable_meter_power_limit",
         "set_compatibility_meter_power_limit",
+        "modbus_read_registers",
     }
     return hass, registry, coordinator
 
@@ -733,3 +736,76 @@ def test_set_battery_config_mode_options_match_work_modes() -> None:
     definition = yaml.safe_load(services_yaml.read_text(encoding="utf-8"))
     options = definition["set_battery_config"]["fields"]["mode"]["selector"]["select"]["options"]
     assert options == BatteryWorkModes.names()
+
+
+async def _read_setup(result=None, error=None):
+    _, registry, coordinator = await _setup_services()
+    api = coordinator.api
+    api.modbus_read_holding_registers = AsyncMock(return_value=result, side_effect=error)
+    api.modbus_read_input_registers = AsyncMock(return_value=result, side_effect=error)
+    return registry, api
+
+
+def _read_call(registry, **data):
+    data = {"device_id": "inverter-device", "register_address": 41501, **data}
+    return _call(**registry.schemas["modbus_read_registers"](data))
+
+
+@pytest.mark.parametrize(
+    ("register_type", "address", "result", "values"),
+    [("holding", 41501, [1, 0, None], [1, 0, None]), ("input", 31001, 7, [7])],
+)
+async def test_modbus_read_returns_registers(register_type, address, result, values) -> None:
+    registry, api = await _read_setup(result)
+    call = _read_call(
+        registry, register_type=register_type, register_address=address, register_count=len(values)
+    )
+    assert await registry.handlers["modbus_read_registers"](call) == {
+        "register_type": register_type,
+        "register_address": address,
+        "values": values,
+    }
+    getattr(api, f"modbus_read_{register_type}_registers").assert_awaited_once_with(
+        data_type=DataType.U16, device_address=3, register_address=address, register_count=len(values)
+    )
+
+
+@pytest.mark.parametrize(
+    ("data", "version", "key"),
+    [
+        ({"register_address": 30001}, "v2", "modbus_address_out_of_range"),
+        ({"register_address": 105536, "register_count": 2}, "v2", "modbus_address_out_of_range"),
+        ({}, "v1", "modbus_unsupported_v1"),
+        ({"device_id": []}, "v2", "no_valid_inverter_targets"),
+        ({"device_id": "meter-device"}, "v2", "invalid_action_target"),
+    ],
+)
+async def test_modbus_read_rejects_bad_requests(data, version, key) -> None:
+    registry, api = await _read_setup([0])
+    api.version = version
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await registry.handlers["modbus_read_registers"](_read_call(registry, **data))
+    assert exc_info.value.translation_key == key
+    api.modbus_read_holding_registers.assert_not_awaited()
+
+
+async def test_modbus_read_needs_exactly_one_inverter() -> None:
+    registry, api = await _read_setup([0])
+    targets = [(SimpleNamespace(api=api), "a"), (SimpleNamespace(api=api), "b")]
+    with (
+        patch.object(services, "_resolve_targets", return_value=targets),
+        pytest.raises(ServiceValidationError) as exc_info,
+    ):
+        await registry.handlers["modbus_read_registers"](_read_call(registry))
+    assert exc_info.value.translation_key == "modbus_read_single_target"
+
+
+@pytest.mark.parametrize(
+    ("result", "error"),
+    [({"function_code": 0x83, "error_code": 2}, None), (None, TimeoutError())],
+)
+async def test_modbus_read_reports_failures(result, error) -> None:
+    registry, _ = await _read_setup(result, error)
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await registry.handlers["modbus_read_registers"](_read_call(registry))
+    assert exc_info.value.translation_key == "modbus_read_failed"

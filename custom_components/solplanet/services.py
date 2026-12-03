@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from typing import cast
 
 import probatio
-from homeassistant.core import HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util.json import JsonValueType
 
 from .client import BatterySchedule, BatteryWorkModes, ScheduleSlot
-from .const import BATTERY_IDENTIFIER, DOMAIN, METER_IDENTIFIER
+from .const import BATTERY_IDENTIFIER, DOMAIN, INVERTER_IDENTIFIER, METER_IDENTIFIER
 from .coordinator import (
     ScheduleSlots,
     SolplanetConfigEntry,
@@ -20,10 +28,14 @@ from .coordinator import (
     validate_gateway_write_target,
     validate_meter_write_target,
 )
+from .modbus import DataType
 
 type ServiceTarget = Mapping[str, str | list[str]]
 type MeterPayload = dict[str, int]
 type MeterPayloadValidator = Callable[[SolplanetDataUpdateCoordinator, MeterPayload], None]
+
+# First address of each register table; the frame generator sends the offset from it.
+_REGISTER_BASES = {"holding": 40001, "input": 30001}
 
 
 def _coerce_schedule_int(value: object) -> int:
@@ -384,6 +396,80 @@ def async_setup_services(hass: HomeAssistant) -> None:
             "abs": 0,
         }
         await _apply_meter_payload(target, payload, compatibility=True)
+
+    async def modbus_read_registers(call: ServiceCall) -> ServiceResponse:
+        """Read raw registers through one inverter's gateway. Nothing is written."""
+        targets = _resolve_targets(hass, _build_target(call), INVERTER_IDENTIFIER)
+        if len(targets) != 1:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="modbus_read_single_target"
+            )
+        coordinator = targets[0][0]
+        if coordinator.api.version != "v2":
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="modbus_unsupported_v1")
+
+        register_type: str = call.data["register_type"]
+        address: int = call.data["register_address"]
+        count: int = call.data["register_count"]
+        base = _REGISTER_BASES[register_type]
+        if not base <= address <= base + 0xFFFF - (count - 1):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="modbus_address_out_of_range",
+                translation_placeholders={"register_type": register_type, "base": str(base)},
+            )
+
+        read = (
+            coordinator.api.modbus_read_holding_registers
+            if register_type == "holding"
+            else coordinator.api.modbus_read_input_registers
+        )
+        try:
+            result = await read(
+                data_type=DataType.U16,
+                device_address=call.data["device_address"],
+                register_address=address,
+                register_count=count,
+            )
+            # One register decodes to a single value; a Modbus exception reply decodes to a dict.
+            if isinstance(result, dict):
+                raise TypeError(f"The device rejected the read: {result}")
+        except Exception as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="modbus_read_failed",
+                translation_placeholders={"error": error_detail(err)},
+            ) from err
+
+        values = result if isinstance(result, list) else [result]
+        return {
+            "register_type": register_type,
+            "register_address": address,
+            "values": cast(list[JsonValueType], values),
+        }
+
+    hass.services.async_register(
+        DOMAIN,
+        "modbus_read_registers",
+        modbus_read_registers,
+        schema=probatio.Schema(
+            {
+                probatio.Optional("entity_id"): probatio.Any(str, [str]),
+                probatio.Optional("device_id"): probatio.Any(str, [str]),
+                probatio.Optional("device_address", default=3): probatio.All(
+                    probatio.Coerce(int), probatio.Range(min=1, max=247)
+                ),
+                probatio.Optional("register_type", default="holding"): probatio.In(list(_REGISTER_BASES)),
+                probatio.Required("register_address"): probatio.All(
+                    probatio.Coerce(int), probatio.Range(min=30001, max=105536)
+                ),
+                probatio.Optional("register_count", default=1): probatio.All(
+                    probatio.Coerce(int), probatio.Range(min=1, max=50)
+                ),
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
 
     # Service schemas stay the same
     hass.services.async_register(
